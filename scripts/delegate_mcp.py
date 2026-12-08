@@ -65,20 +65,27 @@ CLI_COMMAND = "python3 " + shlex.quote(str(Path(__file__).resolve()))
 
 SERVER_INSTRUCTIONS = """\
 This server delegates coding work to a separate agent: Mistral Vibe locally, or the
-Devin CLI in an OS-level sandbox when provider="devin". You stay the orchestrator:
-decide what to delegate, then verify what comes back.
+Devin CLI in an OS-level sandbox when provider="devin". You stay the main orchestrator:
+decide what to delegate, coordinate the overall task, and verify what comes back.
+Neither provider is for main orchestration; do not hand over planning, decomposition,
+verification, or coordination. Delegate only self-contained execution or review units.
+
+Provider selection: use provider="vibe" (the default) for fast implementation: small,
+well-scoped edits, focused bug fixes, and straightforward tests. Use provider="devin"
+for a bit more complicated problems: multi-step investigation or implementation that
+benefits from the Devin CLI's sandboxed autonomous execution.
 
 Every MCP call blocks until it returns. For long tasks, start with delegate_run(background=true),
 keep working, and collect the result later with delegate_wait.
 
 Tools (WHEN picks the tool, HOW calls it):
-  delegate_run  WHEN: a self-contained implementation or review task can be done by the delegate.
-                 DO NOT: use it for work that needs this conversation's context, or for a single
-                 edit you can make yourself.
-                 HOW: pass `task`. Optional provider is "vibe" (default; edits this local checkout)
-                 or "devin" (local Devin CLI with --sandbox and autonomous permission mode; edits
-                 this checkout inside the sandbox). Returns the worker's answer and run metadata.
-                 background=true returns at once with run, run_dir, pid and alias.
+  delegate_run  WHEN: a self-contained implementation or review unit can be done by the delegate.
+                 DO NOT: use it for main orchestration, work that needs this conversation's context,
+                 or a single edit you can make yourself.
+                 HOW: pass `task`. Optional provider is "vibe" (default; fast implementation in this
+                 local checkout) or "devin" (more complicated local work in the Devin CLI sandbox).
+                 Returns the worker's answer and run metadata. background=true returns at once with
+                 run, run_dir, pid and alias.
   delegate_wait      WHEN: collecting a background run. HOW: pass run or alias. Blocks until the run
                  finishes or timeout_s (default 600) passes; a run still going returns status "running".
   delegate_status    WHEN: checking what is running or finished. Never blocks. HOW: optional count (default 10).
@@ -247,7 +254,7 @@ DELEGATE_SCHEMA = {
     "type": "object",
     "properties": {
         "task": {"type": "string", "description": "Self-contained task prompt for the delegate: goal, file paths, constraints, acceptance criteria. The delegate cannot see the Claude Code conversation."},
-        "provider": {"type": "string", "enum": ["vibe", "devin"], "description": "Delegation backend. vibe (default) runs locally in this checkout through Mistral Vibe. devin runs the local Devin CLI with --sandbox and autonomous permission mode; it can edit this checkout, with shell commands confined by the OS sandbox."},
+        "provider": {"type": "string", "enum": ["vibe", "devin"], "description": "Delegation backend. vibe (default) is for fast implementation: small, well-scoped edits and focused fixes in this checkout. devin is for a bit more complicated problems: multi-step local work in the Devin CLI with --sandbox and autonomous permission mode. Neither backend is for main orchestration."},
         "background": {"type": "boolean", "description": "If true, return immediately with run/run_dir/pid/alias and collect the result later with delegate_wait or delegate_status. Default false (blocks until the run ends)."},
         "alias": {"type": "string", "description": "Human-friendly name for this run. Registered in .delegate/aliases.json with run/pid/status; delegate_wait, delegate_interrupt and delegate_status accept the alias in place of the run timestamp."},
         "model": {"type": "string", "description": "Backend model name/alias (--model). For vibe this is an alias from ~/.vibe/config.toml [[models]]; for devin a Devin CLI model UID or family. Empty = backend default routing."},
@@ -265,7 +272,7 @@ DELEGATE_SCHEMA = {
 TOOLS = [
     {
         "name": "delegate_run",
-        "description": "WHEN: a self-contained implementation or review task can be done by Mistral Vibe or the sandboxed Devin CLI instead of you. DO NOT use it for work that needs this conversation's context, or for a single edit you can make yourself. HOW: pass `task` plus optional provider, model, and limits. Both providers edit this local checkout; provider=devin runs shell commands inside the Devin CLI OS sandbox. This call blocks until the run ends and returns the worker's answer and run metadata; background=true returns at once with run, run_dir, pid and alias, collected later with delegate_wait. CLI: {CLI} delegate \"<task>\" [--provider vibe|devin] [--background] [--alias NAME].",
+        "description": "WHEN: a self-contained implementation or review unit can be delegated instead of done by you. Use provider=vibe for fast implementation and provider=devin for a bit more complicated local problem. DO NOT use either provider for main orchestration, work that needs this conversation's context, or a single edit you can make yourself. HOW: pass `task` plus optional provider, model, and limits. Both providers edit this local checkout; provider=devin runs shell commands inside the Devin CLI OS sandbox. This call blocks until the run ends and returns the worker's answer and run metadata; background=true returns at once with run, run_dir, pid and alias, collected later with delegate_wait. CLI: {CLI} delegate \"<task>\" [--provider vibe|devin] [--background] [--alias NAME].",
         "inputSchema": DELEGATE_SCHEMA,
     },
     {

@@ -133,7 +133,12 @@ class ProtocolTests(ServerTestCase):
     def test_initialize_reports_server_info_and_instructions(self):
         (reply,) = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
         self.assertEqual(reply["result"]["serverInfo"]["name"], "delegate-mcp")
-        self.assertIn("delegate_run", reply["result"]["instructions"])
+        instructions = reply["result"]["instructions"]
+        self.assertIn("delegate_run", instructions)
+        self.assertIn("main orchestrator", instructions)
+        self.assertIn("Neither provider is for main orchestration", instructions)
+        self.assertIn('provider="vibe" (the default) for fast implementation', instructions)
+        self.assertIn("a bit more complicated problems", instructions)
 
     def test_ping_and_tools_list(self):
         ping, listing = rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
