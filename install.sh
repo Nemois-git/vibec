@@ -38,6 +38,7 @@ INSTALL_PAIRS=(
   ".claude/commands/delegate.md commands/delegate.md"
   "scripts/delegate_mcp.py mcp/delegate_mcp.py"
   "scripts/delegate.sh mcp/delegate.sh"
+  "scripts/delegate_devin.py mcp/delegate_devin.py"
 )
 
 say() { printf '%s\n' "$*"; }

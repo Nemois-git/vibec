@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT
 """Hermetic tests for scripts/delegate_mcp.py.
 
-A fake `vibe` CLI (tests/fixtures/fake_vibe.sh) replaces Mistral Vibe, so no
-API calls happen. Run from anywhere: python3 -m unittest discover -s tests -v
+Fake `vibe` and `devin` CLIs replace both backends, so no external API calls or
+model calls happen. Run from anywhere: python3 -m unittest discover -s tests -v
 """
 
 import contextlib
@@ -25,13 +25,18 @@ from unittest import mock
 TESTS_DIR = Path(__file__).resolve().parent
 REPO = TESTS_DIR.parent
 SERVER_PATH = REPO / "scripts" / "delegate_mcp.py"
+DEVIN_BACKEND_PATH = REPO / "scripts" / "delegate_devin.py"
 FAKE_VIBE = TESTS_DIR / "fixtures" / "fake_vibe.sh"
+FAKE_DEVIN = TESTS_DIR / "fixtures" / "fake_devin.sh"
 
 ROOT = Path(tempfile.mkdtemp(prefix="delegate-mcp-tests-"))
 BIN = ROOT / "bin"
 PROJ = ROOT / "proj"
 FAKE_VIBE_CMD = f"{BIN / 'vibe'} -p"
+FAKE_DEVIN_CMD = str(BIN / "devin")
 SERVER = None
+
+
 
 
 def load_server(path=SERVER_PATH, name="delegate_mcp"):
@@ -45,9 +50,12 @@ def build_project():
     BIN.mkdir(parents=True)
     shutil.copy(FAKE_VIBE, BIN / "vibe")
     (BIN / "vibe").chmod(0o755)
+    shutil.copy(FAKE_DEVIN, BIN / "devin")
+    (BIN / "devin").chmod(0o755)
     (PROJ / "scripts").mkdir(parents=True)
     (PROJ / ".claude").mkdir()
     shutil.copy(REPO / "scripts" / "delegate.sh", PROJ / "scripts" / "delegate.sh")
+    shutil.copy(REPO / "scripts" / "delegate_devin.py", PROJ / "scripts" / "delegate_devin.py")
     shutil.copy(SERVER_PATH, PROJ / "scripts" / "delegate_mcp.py")
     shutil.copy(REPO / ".mcp.json", PROJ / ".mcp.json")
     (PROJ / ".claude" / "delegate.env").write_text(
@@ -67,6 +75,7 @@ def setUpModule():
 
 def tearDownModule():
     subprocess.run(["pkill", "-f", "--", FAKE_VIBE_CMD], capture_output=True)
+    subprocess.run(["pkill", "-f", "--", FAKE_DEVIN_CMD], capture_output=True)
     shutil.rmtree(ROOT, ignore_errors=True)
 
 
@@ -114,6 +123,7 @@ class ServerTestCase(unittest.TestCase):
         os.environ["DELEGATE_LOG_DIR"] = str(self.log_dir)
         self.addCleanup(os.environ.pop, "DELEGATE_LOG_DIR", None)
         self.addCleanup(subprocess.run, ["pkill", "-f", "--", f"{FAKE_VIBE_CMD} SLEEP"], capture_output=True)
+        self.addCleanup(subprocess.run, ["pkill", "-f", "--", FAKE_DEVIN_CMD], capture_output=True)
 
     def run_dir(self, run):
         return self.log_dir / "runs" / run
@@ -123,7 +133,12 @@ class ProtocolTests(ServerTestCase):
     def test_initialize_reports_server_info_and_instructions(self):
         (reply,) = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
         self.assertEqual(reply["result"]["serverInfo"]["name"], "delegate-mcp")
-        self.assertIn("delegate_run", reply["result"]["instructions"])
+        instructions = reply["result"]["instructions"]
+        self.assertIn("delegate_run", instructions)
+        self.assertIn("main orchestrator", instructions)
+        self.assertIn("Neither provider is for main orchestration", instructions)
+        self.assertIn('provider="vibe" (the default) for fast implementation', instructions)
+        self.assertIn("a bit more complicated problems", instructions)
 
     def test_ping_and_tools_list(self):
         ping, listing = rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
@@ -369,6 +384,177 @@ class StatusTests(ServerTestCase):
         (self.log_dir / "runs" / "corrupt-started").mkdir(parents=True)
         (self.log_dir / "runs" / "corrupt-started" / "started.json").write_text("{bad")
         self.assertEqual(SERVER.call_status({})["structuredContent"]["running"], [])
+
+
+class DevinProviderTests(ServerTestCase):
+    def test_sync_devin_delegation_uses_sandboxed_cli_and_returns_structured_result(self):
+        result = SERVER.call_delegate({
+            "task": "Implement DEVIN_SYNC", "provider": "devin", "model": "fake-model", "time_limit": 10,
+        })
+        sc = result["structuredContent"]
+        self.assertFalse(result["isError"], result["content"][0]["text"])
+        self.assertEqual(sc["provider"], "devin")
+        self.assertEqual(sc["mode"], "sandbox")
+        self.assertEqual(sc["session_id"], "fake-devin-session-1")
+        self.assertIn("DEVIN_ANSWER: Implement DEVIN_SYNC", sc["answer"])
+        self.assertTrue(sc["sandbox"])
+        self.assertEqual(sc["usage"]["total_prompt_tokens"], 10)
+        run_dir = self.run_dir(sc["run"])
+        argv = (run_dir / "argv.txt").read_text(encoding="utf-8")
+        for expected in ("--sandbox", "--permission-mode", "autonomous", "--process-model", "in-process", "--respect-workspace-trust", "false", "--export", "--print"):
+            self.assertIn(expected, argv)
+        config = read_json(run_dir / "devin-config.json")
+        self.assertIn("Write(" + str(PROJ.resolve()) + "/**)", config["permissions"]["allow"])
+        self.assertIn("Read(~/.ssh/**)", config["permissions"]["deny"])
+        export = read_json(run_dir / "export.json")
+        self.assertEqual(export["provider"], "devin")
+        self.assertEqual(export["cost_usd"], 0.01)
+        self.assertEqual(export["devin_export"], "devin-export.json")
+
+    def test_devin_resume_passes_session_id_to_cli(self):
+        first = SERVER.call_delegate({"task": "Implement DEVIN_RESUME", "provider": "devin"})["structuredContent"]
+        result = SERVER.call_delegate({
+            "task": "small correction", "provider": "devin", "session_id": first["session_id"],
+        })
+        self.assertFalse(result["isError"], result["content"][0]["text"])
+        argv = (self.run_dir(result["structuredContent"]["run"]) / "argv.txt").read_text(encoding="utf-8")
+        self.assertIn("--resume", argv)
+        self.assertIn(first["session_id"], argv)
+        self.assertIn("small correction", result["structuredContent"]["answer"])
+
+    def test_background_devin_run_waits_and_records_export(self):
+        started = SERVER.call_delegate({
+            "task": "Implement DEVIN_BACKGROUND", "provider": "devin", "background": True, "alias": "devin-bg",
+        })["structuredContent"]
+        result = SERVER.call_wait({"alias": "devin-bg", "timeout_s": 30})
+        sc = result["structuredContent"]
+        self.assertEqual(sc["status"], "finished")
+        self.assertIn("DEVIN_ANSWER: Implement DEVIN_BACKGROUND", sc["answer"])
+        export = read_json(self.run_dir(started["run"]) / "export.json")
+        self.assertEqual(export["provider"], "devin")
+        self.assertEqual(export["outcome"], "success")
+
+    def test_interrupt_devin_run_stops_cli_and_writes_export(self):
+        started = SERVER.call_delegate({
+            "task": "SLEEP in the sandbox", "provider": "devin", "background": True,
+        })["structuredContent"]
+        self.assertTrue(wait_until(lambda: (self.run_dir(started["run"]) / "argv.txt").exists()))
+        interrupted = SERVER.call_interrupt({"run": started["run"], "wait_s": 15})
+        self.assertFalse(interrupted["isError"], interrupted["content"][0]["text"])
+        result = SERVER.call_wait({"run": started["run"], "timeout_s": 30})
+        self.assertEqual(result["structuredContent"]["outcome"], "interrupted")
+        self.assertEqual(result["structuredContent"]["exit_code"], 3)
+        self.assertTrue((self.run_dir(started["run"]) / "devin-export.json").is_file())
+
+    def test_missing_devin_cli_is_a_structured_error(self):
+        with mock.patch.dict(os.environ, {"DELEGATE_DEVIN_CLI": "/definitely/missing/devin"}):
+            result = SERVER.call_delegate({"task": "Implement NO_CLI", "provider": "devin"})
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["outcome"], "failed")
+        self.assertIn("devin CLI not found", result["structuredContent"]["stderr_tail"])
+
+    def test_doctor_fails_when_devin_auth_status_fails(self):
+        bad = Path(tempfile.mkdtemp(prefix="bad-devin-", dir=ROOT)) / "devin"
+        bad.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo devin-fake; exit 0; fi\nexit 1\n', encoding="utf-8")
+        bad.chmod(0o755)
+        env = dict(os.environ, DELEGATE_DEVIN_CLI=str(bad))
+        proc = subprocess.run(
+            ["bash", str(PROJ / "scripts" / "delegate.sh"), "--provider", "devin", "--doctor", "--log-dir", str(self.log_dir)],
+            cwd=PROJ, capture_output=True, text=True, env=env,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL\tdevin-auth", proc.stdout)
+        self.assertNotIn("PASS\tdevin-auth", proc.stdout)
+
+    def test_doctor_accepts_devin_executable_path_with_spaces(self):
+        spaced = Path(tempfile.mkdtemp(prefix="devin cli ", dir=ROOT)) / "devin cli"
+        shutil.copy(FAKE_DEVIN, spaced)
+        spaced.chmod(0o755)
+        env = dict(os.environ, DELEGATE_DEVIN_CLI=str(spaced))
+        proc = subprocess.run(
+            ["bash", str(PROJ / "scripts" / "delegate.sh"), "--provider", "devin", "--doctor", "--log-dir", str(self.log_dir)],
+            cwd=PROJ, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("PASS\tdevin-auth", proc.stdout)
+
+    def test_doctor_expands_tilde_in_devin_cli_override(self):
+        home = Path(tempfile.mkdtemp(prefix="home-", dir=ROOT))
+        (home / ".local" / "bin").mkdir(parents=True)
+        shutil.copy(FAKE_DEVIN, home / ".local" / "bin" / "devin")
+        (home / ".local" / "bin" / "devin").chmod(0o755)
+        env = dict(os.environ, HOME=str(home), DELEGATE_DEVIN_CLI="~/.local/bin/devin")
+        proc = subprocess.run(
+            ["bash", str(PROJ / "scripts" / "delegate.sh"), "--provider", "devin", "--doctor", "--log-dir", str(self.log_dir)],
+            cwd=PROJ, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("PASS\tdevin-cli", proc.stdout)
+        self.assertIn("PASS\tdevin-auth", proc.stdout)
+
+    def test_relative_devin_cli_override_resolves_before_chdir(self):
+        caller = Path(tempfile.mkdtemp(prefix="caller-", dir=ROOT))
+        (caller / "bin").mkdir()
+        shutil.copy(FAKE_DEVIN, caller / "bin" / "devin")
+        (caller / "bin" / "devin").chmod(0o755)
+        run_dir = caller / "run"
+        env = dict(os.environ, DELEGATE_DEVIN_CLI="bin/devin")
+        proc = subprocess.run(
+            [sys.executable, str(DEVIN_BACKEND_PATH), "--task", "Implement RELATIVE_CLI", "--output-dir", str(run_dir), "--project-dir", str(PROJ)],
+            cwd=caller, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("DEVIN_ANSWER: Implement RELATIVE_CLI", proc.stdout)
+        self.assertEqual(read_json(run_dir / "export.json")["outcome"], "success")
+
+    def test_failed_devin_run_does_not_reuse_stale_export(self):
+        run_dir = Path(tempfile.mkdtemp(prefix="stale-", dir=ROOT))
+        (run_dir / "devin-export.json").write_text(
+            json.dumps({"session_id": "stale-session", "agent": {}, "final_metrics": {}}),
+            encoding="utf-8",
+        )
+        env = dict(os.environ, DELEGATE_DEVIN_CLI="/definitely/missing/devin")
+        proc = subprocess.run(
+            [sys.executable, str(DEVIN_BACKEND_PATH), "--task", "x", "--output-dir", str(run_dir), "--project-dir", str(PROJ)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        export = read_json(run_dir / "export.json")
+        self.assertIsNone(export["session_id"])
+        self.assertFalse((run_dir / "devin-export.json").exists())
+
+    def test_stop_process_group_kills_surviving_devin_subprocesses(self):
+        spec = importlib.util.spec_from_file_location("delegate_devin_test", DEVIN_BACKEND_PATH)
+        backend = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backend)
+        child_code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+        leader_code = (
+            "import subprocess,signal,sys,time;"
+            "child=subprocess.Popen([sys.executable,'-c'," + repr(child_code) + "]);"
+            "print(child.pid,flush=True);signal.signal(signal.SIGTERM,lambda *a: sys.exit(0));time.sleep(30)"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", leader_code], stdout=subprocess.PIPE, start_new_session=True)
+        child_pid = int(proc.stdout.readline())
+        proc.stdout.close()
+        with mock.patch.object(backend, "STOP_GRACE_S", 0.2):
+            backend.stop_process_group(proc)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+    def test_devin_task_file_is_streamed_to_print_stdin(self):
+        task_file = Path(tempfile.mkdtemp(prefix="task-", dir=ROOT)) / "task.md"
+        task_file.write_text("Implement DEVIN_TASK_FILE", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", str(PROJ / "scripts" / "delegate.sh"), "--provider", "devin", "--task-file", str(task_file), "--log-dir", str(self.log_dir)],
+            cwd=PROJ, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("DEVIN_ANSWER: Implement DEVIN_TASK_FILE", proc.stdout)
+        run = proc.stderr.rsplit("run=", 1)[1].split(None, 1)[0]
+        prompt_copy = self.log_dir / "runs" / run / "prompt.txt"
+        self.assertEqual(prompt_copy.read_text(encoding="utf-8"), "Implement DEVIN_TASK_FILE")
+        self.assertEqual(prompt_copy.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.log_dir / "runs" / run).stat().st_mode & 0o777, 0o700)
 
 
 class CliTests(ServerTestCase):

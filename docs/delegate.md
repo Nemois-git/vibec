@@ -1,173 +1,275 @@
-# delegate -- detailed reference
+# delegate — detailed reference
 
-Full reference for the Claude Code -> Mistral Vibe delegation packaged in this repo. Overview: [README.md](../README.md).
+Project-local MCP delegation for Claude Code. The `delegate` MCP server exposes deterministic tools backed by either the local Mistral Vibe CLI or the local Devin CLI running with `--sandbox`.
 
 ## Why MCP and not a subagent
 
-A Claude Code custom subagent always runs on the session's model (`model: inherit` in its frontmatter), so a "vibe" subagent would execute on Sonnet, not Mistral. An MCP tool avoids that: the Claude side only performs a deterministic tool call, and the actual work runs in a `vibe -p` subprocess on whatever model Vibe is configured with. Hence this repo registers `vibe` as an MCP server (`.mcp.json`), not as `.claude/agents/*`.
+A Claude Code subagent inherits the current session model and conversational context. An MCP tool is deterministic and model-agnostic: Claude supplies one self-contained task string; the selected CLI performs the work. Claude remains responsible for decomposition, integration, verification, and final reporting.
 
 ## Components
 
 | File | Role |
 |---|---|
-| `.mcp.json` | Registers the `delegate` MCP server: `python3 scripts/delegate_mcp.py` (relative to the project root; `${CLAUDE_PROJECT_DIR}` is not expanded for project servers, which caused a connection failure). Loaded automatically by Claude Code (CLI, Desktop, VS Code) when the repo is open. |
-| `scripts/delegate_mcp.py` | MCP stdio server (Python stdlib only). Exposes `delegate_run`, `delegate_status`, `delegate_doctor`. Newline-delimited JSON-RPC 2.0 over stdio. |
-| `scripts/delegate.sh` | The single execution engine for both the MCP server and direct shell use: config resolution, `vibe -p` invocation, run logging, `--doctor`. |
-| `.claude/commands/delegate.md` | `/delegate [flags] <task>` slash command; expands to instructions that call `mcp__delegate__delegate_run`. |
-| `.claude/delegate.env` | Shared team defaults (see below). |
-| `.claude/settings.json` | `enableAllProjectMcpServers: true` plus pre-approved `mcp__delegate__*` tool permissions. |
-| `install.sh` | Optional user-level install into `~/.claude` + the `claude mcp add` command. Overwrites existing files by default, so re-running it after `git pull` updates the installed copy; `--skip-existing` keeps existing files. A previous `vibe` install is migrated automatically: its files move to `~/.claude/migrated/` and its user-scope server is replaced by `delegate`. |
+| `.mcp.json` | Registers the `delegate` MCP server: `python3 scripts/delegate_mcp.py`. |
+| `scripts/delegate_mcp.py` | MCP stdio server (newline-delimited JSON-RPC 2.0) plus standalone CLI. Owns MCP argument validation, background process dispatch, aliases, wait/status/interrupt tools, and structured results. |
+| `scripts/delegate.sh` | Shared wrapper. Resolves config precedence, selects the provider, captures stdout/stderr, writes run metadata, implements `--doctor`, and forwards interruption to the backend child. |
+| `scripts/delegate_devin.py` | Devin CLI backend. Starts one non-interactive `devin --print` process with `--sandbox`, supervises interruption/time limits, and normalizes the CLI's ATIF export into `export.json`. |
+| `.claude/commands/delegate.md` | `/delegate` slash command prompt. |
+| `.claude/settings.json` | Auto-enables project MCP servers and pre-approves `mcp__delegate__*` tools. |
+| `.claude/delegate.env` | Shared team defaults. It is parsed, never executed. |
+| `install.sh` | Optional user-level install into `~/.claude`. |
+
+## Provider semantics
+
+### `provider=vibe`
+
+Runs `vibe -p` in the project directory with `--workdir`, per-invocation `--trust`, `--output-dir`, and `--smart-approve`. Vibe edits the exact local checkout, including uncommitted files. `--max-turns`, `--max-price`, `--max-tokens`, `--time-limit`, `--output`, and `--agent` are Vibe-specific controls.
+
+The export is Vibe's own normalized export; `cost_usd`, token usage, model, session ID, stop reason, and warnings are available when Vibe reports them.
+
+### `provider=devin`
+
+Runs `scripts/delegate_devin.py`, which in turn starts one local non-interactive CLI process equivalent to:
+
+```bash
+devin \
+  --config <run-dir>/devin-config.json \
+  --process-model in-process \
+  --sandbox \
+  --permission-mode autonomous \
+  --respect-workspace-trust false \
+  --export <run-dir>/devin-export.json \
+  [--model MODEL] [--resume SESSION_ID] \
+  --print < <run-dir>/prompt.txt
+```
+
+Authentication is the CLI's normal user state from `devin auth login`. This repo does not read or store Devin API keys.
+
+`--print` writes the assistant's final prose to stdout; there is no machine-readable JSON stdout mode. `--export` writes an ATIF conversation export (`devin-export.json`) containing the session ID, agent/model metadata, steps, and `final_metrics`. The backend copies `final_metrics` into normalized `export.json` as `usage`. When the CLI reports `total_cost_usd` there, the backend also mirrors it to top-level `cost_usd`; availability can depend on the CLI version/model. This is reporting only, not a live budget control.
+
+The generated config is deterministic and least-privilege:
+
+- pregrants `Read(<project>/**)` and `Write(<project>/**)`;
+- denies reads for common credential material such as `~/.ssh/**`, cloud credential directories, `.env*`, `*.pem`, and `*.key`;
+- leaves sandbox network filtering unrestricted (`network_mode: "full"`, no domain allowlist) so package installation and repository access behave like normal CLI use.
+
+`--sandbox` places shell commands in the CLI's OS-level sandbox. Writes are constrained to the workspace plus granted write scopes. Direct edit/write tool calls still follow permission scopes, so the generated project write grant is required for unattended autonomous operation. Sensitive reads can additionally be blocked by deny rules. Devin can see uncommitted local files because it works in the same checkout.
+
+Supported Devin controls are `--model`, `--resume`, and wrapper-enforced `--time-limit`. The Devin CLI currently has no equivalent hard `--max-turns`, `--max-tokens`, or `--max-price` flags; those settings remain Vibe-only.
 
 ## MCP server internals (`scripts/delegate_mcp.py`)
 
-- **Transport**: stdio, one JSON-RPC 2.0 message per line. Handles `initialize` (echoes the client's `protocolVersion`, advertises `capabilities.tools`), `ping`, `tools/list`, `tools/call`, ignores `notifications/*`, and answers unknown methods with `-32601` when they carry an id.
+- **Transport**: newline-delimited JSON-RPC 2.0 over stdio (MCP stdio transport).
+- **Protocol version**: `2025-06-18`; responses include `structuredContent` where applicable.
 - **Path resolution**: `PROJECT_DIR` = `$CLAUDE_PROJECT_DIR` (set by Claude Code); otherwise the current directory if it contains `scripts/delegate.sh`; otherwise the parent of the server's directory; otherwise the server's directory. The wrapper is resolved from `$DELEGATE_WRAPPER`, else `<project>/scripts/delegate.sh`, else next to the server script (user-level install layout).
-- **Execution**: `delegate_run` runs `bash scripts/delegate.sh -- "<task>"` as a subprocess with `DELEGATE_META_FILE` pointing at a temp file. The wrapper writes one JSON line there (`run`, `rc`, `duration_s`, `run_dir`, `mode`, `model`, `agent`), which is how the server learns the run dir deterministically. The MCP-side subprocess timeout is `time_limit + 120s`.
-- **Result**: the tool result's `structuredContent` merges the wrapper meta with the run's `export.json`: `answer`, `exit_code`, `duration_s`, `run`, `run_dir`, `mode`, `model`, `session_id`, `cost_usd`, `usage`, `outcome`, `stop_reason`, `vibe_version`, `stderr_tail`. `isError` is set when the run's exit code is non-zero.
+- **Config precedence**: tool arguments > environment variables > `.claude/delegate.env` > built-in defaults.
+- **Process isolation**: delegated children use `start_new_session=True`, `stdin=DEVNULL`, and never share the MCP protocol pipe.
+- **Interruption**: `delegate_interrupt` resolves wrapper/backend PIDs and signals those PIDs directly, never the MCP server's own process group.
 
 ### Tool schemas
 
-`delegate_run` (required: `task`): optional `background` (bool -- start detached and return immediately with run/run_dir/pid), `alias` (caller-chosen name registered in `.delegate/aliases.json`, so later tools can address the run by name), `session_id` (resume an existing session; the task is appended via `--resume`), `model`, `agent`, `max_turns`, `max_price`, `max_tokens`, `time_limit`, `output` (text|json|streaming). Missing options fall back to env > `.claude/delegate.env` > defaults, exactly like the shell wrapper. `mode` is gone: a value other than `smart` is refused, because every run passes `--smart-approve`.
+`delegate_run`:
 
-`delegate_wait` (required: `run` or `alias`, optional `timeout_s` default 600): polls `runs/<run>/meta.json` until the background run finishes, then returns the same structured result as a synchronous `delegate_run` (answer from `stdout.txt`, plus `export.json` fields). Returns `status: "running"` on timeout.
+- required: `task`
+- optional shared: `provider` (`vibe`/`devin`), `background`, `alias`, `session_id`, `model`, `time_limit`
+- Vibe-only in practice: `agent`, `max_turns`, `max_price`, `max_tokens`, `output`
 
-`delegate_status` (optional: `count`, default 10): currently running runs (from `runs/*/started.json` without `meta.json`) plus the last `count` finished runs (from `runs.log`), the newest finished run's `export.json` summary with a `delegate_run(session_id=...)` hint, and the alias registry.
+`delegate_wait` (optional `timeout_s`, default 600) blocks until a run finishes, times out, or has no live processes. It returns the same structured result shape as a synchronous `delegate_run` when finished.
 
-`delegate_interrupt` (required: `run` or `alias`, optional `wait_s` default 30): resolves the run, then finds the wrapper (`--run-id <run>`) and vibe (`--output-dir .../runs/<run>`) processes via the alias registry PID plus `pgrep -f` fallback, and sends SIGTERM, so vibe writes `export.json` and exits 3. Signals PIDs directly (never the process group) so a synchronous run can never take down the MCP server.
+`delegate_status` (optional `count`, default 10) reports currently running runs, recent finished runs, the newest normalized export summary with a resume hint, and the alias registry.
 
-`delegate_doctor`: runs `scripts/delegate.sh --doctor` and returns its `PASS`/`WARN`/`FAIL` lines; `isError` when any check fails, so it works as a CI gate.
+`delegate_interrupt` (optional `wait_s`, default 30) sends SIGTERM and waits for the process set to exit. Both backends write a normalized export when possible. Interrupted runs use outcome `interrupted` and exit code 3.
 
-### Background (detached) execution
+`delegate_doctor` invokes `delegate.sh --doctor` and returns its tabular checks.
 
-In background mode the server generates the run timestamp itself, passes `--run-id <ts>` to the wrapper, pre-creates `runs/<ts>/`, points `DELEGATE_META_FILE` at `runs/<ts>/meta.json`, and starts the wrapper with `subprocess.Popen(..., start_new_session=True, stdin=DEVNULL)` with stdout/stderr redirected to `runs/<ts>/server.log`. The wrapper writes `started.json` at launch (pid, started_at, mode, task preview) and `meta.json` at completion, so `delegate_status` can distinguish running from finished runs even across MCP server restarts.
+### Background execution
 
-Runs are addressable three ways: the returned `pid`, the run timestamp (`runs/<ts>`), or a caller-chosen `alias` stored in `.delegate/aliases.json` (alias -> run/run_dir/pid/status/session_id/rc). `delegate_wait`/`delegate_interrupt` accept either form; PID lookup uses the registry first (immune to the fork/exec race right after spawn) and falls back to `pgrep -f` on the run-specific cmdline. The server reaps dead wrapper children (`waitpid WNOHANG`) so a finished run is never mistaken for a live one.
+With `background=true`, the MCP server:
+
+1. chooses a timestamp run ID;
+2. creates `.delegate/runs/<run>/` before dispatch;
+3. starts the wrapper detached with a fixed `--run-id`;
+4. records the dispatch PID in `dispatch.pid`;
+5. registers `alias` in `.delegate/aliases.json` when supplied;
+6. returns immediately.
+
+This makes the run addressable before the wrapper has written `started.json`.
 
 ### Direct CLI (no MCP)
 
-The installed server file is both the MCP stdio server and a standalone CLI with the same commands; each prints the same JSON result object as the MCP tool. MCP calls block until they return -- the reading side (wait = wake-on-finish, status = monitor) is what you use as CLI outside MCP. If you attach an external monitor or async watcher (harness tooling that polls runs), drive it through the CLI -- MCP calls block, so they are not suitable for watch loops:
+The server file doubles as a CLI and prints the same result JSON on stdout:
 
 ```bash
 # user-level install (install.sh):
 PY="$HOME/.claude/mcp/delegate_mcp.py"
 # project scope, from the repo root:
 # PY="$PWD/scripts/delegate_mcp.py"
-python3 "$PY" wait RUN_OR_ALIAS [--timeout S]     # wake-on-finish: blocks until .delegate/runs/<run>/meta.json appears
-python3 "$PY" status [--count N]                  # monitor: running + finished runs + aliases
-# the file also accepts delegate/interrupt/doctor with the same arguments as the MCP tools
+
+python3 "$PY" delegate "Summarize README.md"
+python3 "$PY" delegate "Fix the flaky parser test" --provider devin --time-limit 1200
+python3 "$PY" delegate "Long refactor" --background --alias refactor
+python3 "$PY" wait refactor --timeout 600
+python3 "$PY" status
+python3 "$PY" interrupt refactor
+python3 "$PY" doctor
 ```
 
-Run with the target project as cwd (or `CLAUDE_PROJECT_DIR` set). The MCP `initialize` result also carries these instructions in its `instructions` field.
+Run with the target project as cwd or `CLAUDE_PROJECT_DIR` set. The MCP `initialize` result also carries usage instructions in its `instructions` field.
 
 ## Wrapper internals (`scripts/delegate.sh`)
 
-```
-delegate.sh [options] -- "<task prompt>"
-delegate.sh [options] --task-file PATH
-delegate.sh --doctor
-```
+Important flags:
 
-| Flag | Maps to | Notes |
-|---|---|---|
-| `--model ALIAS` | `--model ALIAS` | Alias from the user's `~/.vibe/config.toml` `[[models]]`. |
-| `--agent NAME` | `--agent NAME` | Agent profile, e.g. a bounded profile in `~/.vibe/agents/NAME.toml`. |
-| `--max-turns N` | `--max-turns N` | Assistant-turn budget (root + subagents). |
-| `--max-price D` | `--max-price D` | Cumulative USD cap. `0` stops the run once anything has cost money. |
-| `--max-tokens N` | `--max-tokens N` | Cumulative token cap. |
-| `--time-limit S` | `--time-limit S` | Wall-clock interrupt; vibe exits with code 3 and still writes the export. |
-| `--output text\|json\|streaming` | `--output FMT` | `text` = final answer on stdout. |
-| `--log-dir DIR` | -- | Absolute, or relative to the project root. |
-| `--config FILE` | -- | Alternate config file. |
-| `--task-file PATH` | `--prompt-file PATH` | Reads the task from a file (for long prompts). |
-| `--run-id TS` | -- | Fixes the run directory name (used by the MCP server for background runs, so the caller knows `run_dir` up front). |
-| `--alias NAME` | -- | Records the name in `started.json`/`meta.json` and the MCP alias registry, so `delegate_wait`/`delegate_interrupt`/`delegate_status` can use NAME instead of the timestamp. |
-| `--resume ID` | `--resume ID` | Resumes an existing session for a small follow-up on that same run; the task is appended as a message. New tasks need a new delegation without `session_id`. The session keeps its pinned model/agent. |
-| `--doctor` | -- | Integration check, no task run. |
+| Flag | Meaning |
+|---|---|
+| `--provider vibe\|devin` | Select local Vibe or sandboxed local Devin CLI. Default `vibe`. |
+| `--model NAME` | Backend model name/alias. Passed to both providers. |
+| `--agent NAME` | Vibe agent profile. Ignored for Devin. |
+| `--resume ID` | Resume an existing provider session ID. |
+| `--run-id TS` | Fix the run directory name; used internally for background dispatch. |
+| `--alias NAME` | Human-friendly name recorded in metadata and the alias registry. |
+| `--max-turns N` | Vibe-only turn cap. |
+| `--max-price D` | Vibe-only cost cap. |
+| `--max-tokens N` | Vibe-only token cap. |
+| `--time-limit S` | Wall-clock limit. Enforced for both providers. |
+| `--output FMT` | Vibe-only `text`/`json`/`streaming` stdout mode. |
+| `--log-dir DIR` | Run log directory. |
+| `--config FILE` | Alternate `KEY=VALUE` config file. |
+| `--doctor` | Health check. |
 
-The wrapper always adds: `-p "<task>"` (or `--prompt-file`), `--workdir "$PROJECT_DIR"`, `--trust`, `--output "$OUTPUT"`, `--output-dir "$RUN_DIR"`.
+For Vibe, the wrapper always adds `-p` (or `--prompt-file`), `--workdir "$PROJECT_DIR"`, `--trust`, `--output`, `--output-dir`, and `--smart-approve`.
+
+For Devin, the wrapper invokes `python3 scripts/delegate_devin.py` with the task or prompt file, output directory, project directory, optional model/session ID, and wall-clock limit. The helper writes the exact prompt to `prompt.txt` and pipes it to `--print`, avoiding argv length limits and ambiguity between `--print` and `--prompt-file`.
 
 ### Configuration resolution
 
-Precedence: **tool args / CLI flags > environment variables > `.claude/delegate.env` > built-in default.**
+The config file is parsed as plain `KEY=VALUE` lines (`#` comments, CRLF tolerated); it is never sourced or evaluated. Recognized keys:
 
-The config file is parsed as plain `KEY=VALUE` lines (`#` comments, CRLF tolerated); it is never sourced or evaluated. Recognized keys: `DELEGATE_MODEL`, `DELEGATE_AGENT`, `DELEGATE_MAX_TURNS`, `DELEGATE_MAX_PRICE`, `DELEGATE_MAX_TOKENS`, `DELEGATE_TIME_LIMIT`, `DELEGATE_OUTPUT`, `DELEGATE_LOG_DIR`. Each has the same-named environment variable as its override. Built-in defaults: empty model/agent, `200` turns, `10` USD, `3600` s, `text`, `.delegate`. Approval is not configurable: every run passes `--smart-approve`.
+- `DELEGATE_PROVIDER`
+- `DELEGATE_MODEL`
+- `DELEGATE_AGENT`
+- `DELEGATE_MAX_TURNS`
+- `DELEGATE_MAX_PRICE`
+- `DELEGATE_MAX_TOKENS`
+- `DELEGATE_TIME_LIMIT`
+- `DELEGATE_OUTPUT`
+- `DELEGATE_LOG_DIR`
 
-Per-user overrides without touching the shared file:
+Each has the same-named environment variable as its override. CLI flags win over both.
+
+Examples:
 
 ```bash
 DELEGATE_MODEL=my-fast-model DELEGATE_MAX_PRICE=2 bash scripts/delegate.sh -- "..."
+DELEGATE_PROVIDER=devin bash scripts/delegate.sh --time-limit 1200 -- "..."
 ```
 
 ## Run logs and monitoring schema
 
-Each run appends one TSV line to `$LOG_DIR/runs.log`:
+Every run appends one TSV row to `.delegate/runs.log`:
 
 ```
-20260101-123045  0  42  smart  default  -  200  10  Add input validation to ...
-|                |  |  |      |         |  |    |  +-- task preview (first 160 chars, tabs/newlines flattened)
-|                |  |  |      |         |  |    +-- max_price
-|                |  |  |      |         |  +-- max_turns
-|                |  |  |      |         +-- agent ("-" when unset)
-|                |  |  |      +-- model ("default" when unset)
-|                |  |  +-- approve mode (always smart)
-|                |  +-- duration_s
-|                +-- exit code
-+-- timestamp
+run  exit_code  duration_s  mode  model  agent  max_turns  max_price  task_preview
 ```
 
-and creates `$LOG_DIR/runs/<timestamp>/` with `stdout.txt`, `stderr.txt`, `export.json` (keys: `vibe_version`, `usage`, `cost_usd`, `stop_reason`, `outcome`, `exit_code`, `session_id`, `limits`, `config`, `steps`, `journal_dir`, `started_at`, `ended_at`, `error`, `schema_version`), and `session/` (journal copy).
+Each `.delegate/runs/<timestamp>/` contains some or all of:
 
-`--doctor` output: one `PASS|WARN|FAIL <name> <detail>` line per check -- `vibe-cli` (PATH + `vibe --version`), `claude-code`, `mcp` (`.mcp.json` + `scripts/delegate_mcp.py` present), `config` (file + key count), `log-dir` (writable), `jq`; then `doctor: N failure(s)`.
+| File | Meaning |
+|---|---|
+| `started.json` | Present while/after the run starts; includes command metadata, mode, model, task preview, and wrapper PID. |
+| `meta.json` | Final lifecycle metadata used by `delegate_wait`: run ID, exit code, duration, mode, model, run directory. |
+| `stdout.txt` | Backend stdout. For both providers this is intended to be the final answer text. |
+| `stderr.txt` | Backend stderr. Devin CLI subprocess output can be verbose because `--print` does not suppress it. |
+| `export.json` | Normalized cross-provider result. |
+| `prompt.txt` | Exact prompt streamed to `devin --print` on stdin. |
+| `devin-config.json` | Generated least-privilege Devin CLI config. |
+| `devin-export.json` | Raw ATIF export produced by the Devin CLI. |
+| `session/` | Copied Vibe session journal when available. |
+
+Normalized Devin `export.json` includes:
+
+```json
+{
+  "provider": "devin",
+  "schema_version": 1,
+  "session_id": "...",
+  "usage": {"total_prompt_tokens": 0},
+  "outcome": "success|failed|interrupted|partial",
+  "exit_code": 0,
+  "stop_reason": "finished|error|interrupted|time_limit_exceeded|missing_export",
+  "devin_version": "...",
+  "model": "...",
+  "permission_mode": "autonomous",
+  "sandbox": true,
+  "devin_export": "devin-export.json"
+}
+```
+
+`usage` is copied from ATIF `final_metrics`; exact keys depend on the CLI version. Cost is omitted unless the CLI itself starts reporting it.
+
+## Devin doctor checks
+
+`bash scripts/delegate.sh --provider devin --doctor` checks:
+
+1. `python3` is available;
+2. the `devin` binary is executable (`DELEGATE_DEVIN_CLI` can point at a non-PATH binary);
+3. `devin auth status` does not report `Not logged in` (the CLI exits 0 even when logged out, so output must be parsed);
+4. platform sandbox prerequisites exist (Seatbelt on macOS; `bwrap` and `socat` on Linux);
+5. MCP/project files and the log directory are usable.
 
 ## Extension points
 
-- **Bounded Vibe profiles**: create an agent profile in `~/.vibe/agents/NAME.toml` with `[tools.bash] allowlist = [...]` and pass it via `agent` / `DELEGATE_AGENT` / `--agent`. This is the only way to widen what a delegated run may do: every run passes `--smart-approve`, which enforces allowlists instead of bypassing them.
-- **Custom system prompt for delegated runs**: `vibe -p` supports `--system-prompt-file PATH`; add it to the wrapper's `args` if your team standardizes one.
-- **Tool narrowing**: `--enabled-tools` / `--disabled-tools` (repeatable) restrict what the delegated run may use.
-- **Isolated risky runs**: `vibe --worktree` runs the task in a separate git worktree under `$VIBE_HOME/worktrees`; the wrapper does not use it by default.
-- **Model aliases**: define them per user in `~/.vibe/config.toml` (`[[models]]` with `alias = "..."`), reference via `model` / `DELEGATE_MODEL`. The repo intentionally ships no `[[providers]]` so it never overrides a user's auth setup.
-- **User-level MCP install**: `install.sh` copies `delegate_mcp.py` + `delegate.sh` to `~/.claude/mcp/`; register with `claude mcp add delegate --scope user -- python3 "$HOME/.claude/mcp/delegate_mcp.py"`. The server then uses `$CLAUDE_PROJECT_DIR` as the project and the copied wrapper.
+- **Different Devin binary**: set `DELEGATE_DEVIN_CLI` when the binary is not on PATH.
+- **Additional backends**: add a provider branch in `delegate.sh`; keep the wrapper/MCP interface unchanged.
+- **User-level MCP install**: `install.sh` copies `delegate_mcp.py`, `delegate.sh`, and `delegate_devin.py` to `~/.claude/mcp/`; register with `claude mcp add delegate --scope user -- python3 "$HOME/.claude/mcp/delegate_mcp.py"`.
+- **Custom Devin permission policy**: today the helper intentionally generates a deterministic config. Extending it should preserve least-privilege project write scopes and credential deny rules.
 
 ## Examples
 
 ```bash
-# MCP handshake smoke test (no API call)
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+# MCP handshake smoke test (no backend call)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
   | python3 scripts/delegate_mcp.py
 
-# 1. Smoke test through the wrapper (no tool calls, price cap)
-bash scripts/delegate.sh --max-price 0.5 -- "Reply with exactly: OK"
+# 1. Smoke test through the Vibe wrapper (no tool calls, price cap)
+bash scripts/delegate.sh --max-turns 2 --max-price 0.10 -- \
+  "Reply with exactly: DELEGATE_OK. Do not use tools."
 
-# 2. Delegate a refactor through the wrapper directly
-bash scripts/delegate.sh --max-turns 100 --max-price 5 -- \
-  "Refactor scripts/ to use a shared parse_args helper. Acceptance: bash -n passes on all scripts. Do not touch .claude/."
+# 2. Delegate a local refactor through Vibe
+bash scripts/delegate.sh -- \
+  "In scripts/delegate.sh, extract repeated log-dir resolution into a shell function. Acceptance: bash -n passes."
 
-# 3. Long task from a file
-bash scripts/delegate.sh --task-file /tmp/migration-plan.md
+# 3. Delegate through the sandboxed Devin CLI
+bash scripts/delegate.sh --provider devin --time-limit 1200 -- \
+  "Fix the flaky parser test. Acceptance: focused tests pass."
 
-# 4. Inspect runs
-bash scripts/delegate.sh --doctor
-tail -5 .delegate/runs.log
-jq '{vibe_version, usage, cost_usd, stop_reason, outcome, exit_code, session_id, limits}' \
-  .delegate/runs/$(ls .delegate/runs | tail -1)/export.json
+# 4. Long task from a file
+bash scripts/delegate.sh --provider devin --task-file /tmp/delegate-task.md
+
+# 5. Inspect runs
+ls -lt .delegate/runs | head
+cat .delegate/runs/<ts>/export.json
+cat .delegate/runs/<ts>/devin-export.json   # Devin runs
 ```
 
 ## FAQ
 
-**Q: Why a wrapper script at all if there is an MCP server?**
-A: One execution path for both shell/CI use and MCP use: config precedence, the approval policy, budget guards, and logging live in exactly one place (`delegate.sh`). The MCP server is a thin JSON-RPC adapter that shells out to it and enriches the result with `export.json`.
+**Q: Can Claude continue while a delegated task runs?**
 
-**Q: Can Claude Code monitor a run while it is in progress?**
-A: Yes -- start it with `background=true`, watch it in `delegate_status` (running section from `started.json`), or use `output: "streaming"` and tail `runs/<ts>/server.log`. You can also resume the session interactively with `vibe -c` / `vibe --resume <session_id>`.
+A: Yes — start it with `background=true`, continue orchestration, then collect with `delegate_wait`. `delegate_status` is non-blocking.
 
-**Q: How do I steer a run that is still in progress?**
-A: `delegate_interrupt(run=...)` sends SIGTERM (vibe writes `export.json` and exits 3), then `delegate_run(session_id=..., task=...)` resumes the same run's session with a small follow-up appended via `--resume`. New tasks need a new delegation without `session_id`. Never edit the session journal by hand -- `--resume` appends the message for you, and the resumed session keeps its pinned model/agent.
+**Q: What happens on interrupt?**
 
-**Q: What happens when a budget guard trips?**
-A: Vibe stops the run, writes `export.json` with the stop reason, and the wrapper propagates the exit code; `runs.log` records the non-zero rc and the MCP tool sets `isError`.
+A: The wrapper forwards SIGTERM. Vibe writes its export and exits. The Devin backend terminates the CLI process group, normalizes any available ATIF export, records outcome `interrupted`, and uses exit code 3. Resume only for small follow-ups with `session_id`; unrelated tasks need a new session.
 
-**Q: Is the delegate config file executed?**
-A: No. Both the wrapper and the MCP server parse it line-by-line as `KEY=VALUE` text. Only the two scripts run, and they are part of the repo you already trust.
+**Q: Can Devin see uncommitted local files?**
+
+A: Yes. It runs locally in the same checkout. Sandbox filesystem restrictions apply, but they do not hide uncommitted project files.
+
+**Q: Why can a Devin run not write outside the project?**
+
+A: That is deliberate. `--sandbox` plus the generated `Write(<project>/**)` scope is the security boundary. Do not bypass it with dangerous permission modes.
+
+**Q: Why no Devin cost budget?**
+
+A: The Devin CLI exposes no hard cost/turn/token budget flags for non-interactive use. The integration enforces `--time-limit` and reports final token/cost metrics when the CLI exports them, but does not pretend that a spend cap exists.

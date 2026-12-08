@@ -91,7 +91,7 @@ class InstallTests(unittest.TestCase):
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
         dest = self.home / ".claude"
-        for rel in ["commands/delegate.md", "mcp/delegate_mcp.py", "mcp/delegate.sh"]:
+        for rel in ["commands/delegate.md", "mcp/delegate_mcp.py", "mcp/delegate.sh", "mcp/delegate_devin.py"]:
             self.assertTrue((dest / rel).is_file(), rel)
         self.assertEqual(self.servers()["delegate"]["args"], [str(dest / "mcp/delegate_mcp.py")])
 
