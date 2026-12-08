@@ -2,23 +2,24 @@
 # Copyright (c) 2026 Jeongcheol Kim
 # Licensed under the MIT License; see LICENSE at the repository root.
 # SPDX-License-Identifier: MIT
-"""MCP stdio server that exposes Mistral Vibe to Claude Code as tools.
+"""MCP stdio server that exposes Mistral Vibe or the sandboxed Devin CLI to Claude Code as tools.
 
 Tools:
-  delegate_run   run a self-contained task headless via the installed
-                  delegate.sh wrapper (sits next to this file)
-                  and return Vibe's answer plus run metadata (session_id, cost,
-                  usage, outcome, run dir) from the run's export.json.
+  delegate_run   run a self-contained task via the installed delegate.sh wrapper
+                  (sits next to this file) and return the worker's answer plus run
+                  metadata (session_id, cost, usage, outcome, run dir) from the
+                  run's export.json.
                   With background=true, starts the run detached and returns
                   immediately (run, run_dir, pid) so the orchestrator is not blocked.
   delegate_wait       block until a background run finishes, then return the same
                   structured result as a synchronous delegate_run
   delegate_status     recent runs (finished + currently running) from .delegate
-  delegate_interrupt  SIGTERM a running delegation (vibe writes export.json, exit 3)
+  delegate_interrupt  SIGTERM a running delegation (the backend writes export.json, exit 3)
   delegate_doctor     integration health check (delegates to the wrapper's --doctor)
 
 Transport: newline-delimited JSON-RPC 2.0 over stdio (MCP stdio transport).
-Stdlib only, so the only runtime requirements are python3 and the vibe CLI.
+Stdlib only. The vibe backend requires the vibe CLI; the devin backend requires
+the Devin CLI with authentication from `devin auth login`.
 
 Config precedence mirrors the wrapper: tool arguments > environment
 variables > .claude/delegate.env > built-in defaults.
@@ -63,18 +64,21 @@ SERVER_INFO = {"name": "delegate-mcp", "version": "2.0.0"}
 CLI_COMMAND = "python3 " + shlex.quote(str(Path(__file__).resolve()))
 
 SERVER_INSTRUCTIONS = """\
-This server delegates coding work to Mistral Vibe, a separate agent. You stay the orchestrator:
+This server delegates coding work to a separate agent: Mistral Vibe locally, or the
+Devin CLI in an OS-level sandbox when provider="devin". You stay the orchestrator:
 decide what to delegate, then verify what comes back.
 
 Every MCP call blocks until it returns. For long tasks, start with delegate_run(background=true),
 keep working, and collect the result later with delegate_wait.
 
 Tools (WHEN picks the tool, HOW calls it):
-  delegate_run  WHEN: a self-contained implementation or review task can be done by Vibe.
+  delegate_run  WHEN: a self-contained implementation or review task can be done by the delegate.
                  DO NOT: use it for work that needs this conversation's context, or for a single
                  edit you can make yourself.
-                 HOW: pass `task`. Returns Vibe's answer and run metadata. background=true returns
-                 at once with run, run_dir, pid and alias.
+                 HOW: pass `task`. Optional provider is "vibe" (default; edits this local checkout)
+                 or "devin" (local Devin CLI with --sandbox and autonomous permission mode; edits
+                 this checkout inside the sandbox). Returns the worker's answer and run metadata.
+                 background=true returns at once with run, run_dir, pid and alias.
   delegate_wait      WHEN: collecting a background run. HOW: pass run or alias. Blocks until the run
                  finishes or timeout_s (default 600) passes; a run still going returns status "running".
   delegate_status    WHEN: checking what is running or finished. Never blocks. HOW: optional count (default 10).
@@ -82,19 +86,20 @@ Tools (WHEN picks the tool, HOW calls it):
                  wait_s (default 30). To resume that same run with a small follow-up, use delegate_run(session_id=...).
   delegate_doctor    WHEN: verifying the setup after install, or as a CI gate. HOW: no args.
 
-Writing the task: Vibe sees only `task`. Include the goal, file paths, constraints and acceptance
-criteria. Example:
+Writing the task: the delegate sees only `task`. Include the goal, file paths, constraints and acceptance
+criteria. For provider="devin", the worker runs locally in the Devin CLI sandbox and can edit
+the checkout, but shell commands are confined to the workspace and granted write scopes. Example:
   In scripts/x.py rename parse() to parse_input() and update its two call sites in tests/test_x.py.
   Done when python3 -m unittest passes.
 
 Failures: when a result has isError true, do not report success. Read exit_code, outcome and
 stderr_tail from structuredContent. To finish or fix that same run, resume it with
-delegate_run(session_id=..., task=<small follow-up>). Otherwise retry with a new delegation
-(no session_id) and a smaller, more specific task.
+delegate_run(session_id=..., task=<small follow-up>, provider=<same provider>). Otherwise retry
+with a new delegation (no session_id) and a smaller, more specific task.
 
 Sessions: session_id is for resuming one run or making a small change to it. It is not a
-worker to reuse: each new task is a new delegation without session_id, so Vibe starts with a
-clean context.
+worker to reuse: each new task is a new delegation without session_id, so the worker starts
+with a clean context.
 
 Outside MCP (shell scripts, CI, external monitors), use the CLI. It prints the same JSON result on stdout:
   {CLI} wait RUN_OR_ALIAS [--timeout S]
@@ -172,7 +177,7 @@ def pid_alive(pid: int) -> bool:
         return True
 
 
-# Pids of a run: the wrapper (from dispatch.pid, alive before it writes started.json), its vibe
+# Pids of a run: the wrapper (from dispatch.pid, alive before it writes started.json), its backend
 # child (pgrep), and the alias registry pid. pgrep gets "--" so a pattern is never read as a flag.
 def run_pids(run: str) -> list:
     pids = set()
@@ -241,17 +246,18 @@ def resolve_run(x: str) -> str:
 DELEGATE_SCHEMA = {
     "type": "object",
     "properties": {
-        "task": {"type": "string", "description": "Self-contained task prompt for Vibe: goal, file paths, constraints, acceptance criteria. Vibe cannot see the Claude Code conversation."},
+        "task": {"type": "string", "description": "Self-contained task prompt for the delegate: goal, file paths, constraints, acceptance criteria. The delegate cannot see the Claude Code conversation."},
+        "provider": {"type": "string", "enum": ["vibe", "devin"], "description": "Delegation backend. vibe (default) runs locally in this checkout through Mistral Vibe. devin runs the local Devin CLI with --sandbox and autonomous permission mode; it can edit this checkout, with shell commands confined by the OS sandbox."},
         "background": {"type": "boolean", "description": "If true, return immediately with run/run_dir/pid/alias and collect the result later with delegate_wait or delegate_status. Default false (blocks until the run ends)."},
         "alias": {"type": "string", "description": "Human-friendly name for this run. Registered in .delegate/aliases.json with run/pid/status; delegate_wait, delegate_interrupt and delegate_status accept the alias in place of the run timestamp."},
-        "model": {"type": "string", "description": "Vibe model alias (--model) from your ~/.vibe/config.toml [[models]]. Empty = Vibe default routing. Set it for new runs; leave it empty when resuming with session_id."},
-        "agent": {"type": "string", "description": "Vibe agent profile (--agent), e.g. a bounded profile from ~/.vibe/agents/."},
-        "session_id": {"type": "string", "description": "Resume this existing Vibe session (--resume <id>) to finish or make a small follow-up on that same run. Do not reuse a session for unrelated tasks; start a new delegation without session_id instead. Get it from a previous delegate_run result, delegate_status, or the run's export.json."},
-        "max_turns": {"type": "integer", "description": "Max assistant turns (--max-turns). Default 200."},
-        "max_price": {"type": "number", "description": "Max cumulative cost in USD (--max-price). Default 10."},
-        "max_tokens": {"type": "integer", "description": "Max cumulative tokens (--max-tokens)."},
-        "time_limit": {"type": "integer", "description": "Wall-clock seconds before Vibe interrupts the run (--time-limit). Default 3600."},
-        "output": {"type": "string", "enum": ["text", "json", "streaming"], "description": "vibe -p output format. Default: text (final answer)."},
+        "model": {"type": "string", "description": "Backend model name/alias (--model). For vibe this is an alias from ~/.vibe/config.toml [[models]]; for devin a Devin CLI model UID or family. Empty = backend default routing."},
+        "agent": {"type": "string", "description": "Vibe agent profile (--agent), e.g. a bounded profile from ~/.vibe/agents/. Only used by provider=vibe."},
+        "session_id": {"type": "string", "description": "Resume this existing backend session to finish or make a small follow-up on that same run. For vibe this is the Vibe session id; for devin the Devin CLI session id. Do not reuse a session for unrelated tasks; start a new delegation without session_id instead."},
+        "max_turns": {"type": "integer", "description": "Max assistant turns (--max-turns). Default 200. Only used by provider=vibe."},
+        "max_price": {"type": "number", "description": "Max cumulative cost in USD. Default 10. Only used by provider=vibe; the Devin CLI does not expose an equivalent hard budget flag."},
+        "max_tokens": {"type": "integer", "description": "Max cumulative tokens (--max-tokens). Only used by provider=vibe."},
+        "time_limit": {"type": "integer", "description": "Wall-clock seconds before the delegation is interrupted. Default 3600. Enforced by the Devin backend wrapper for provider=devin."},
+        "output": {"type": "string", "enum": ["text", "json", "streaming"], "description": "vibe -p output format. Default: text (final answer). Only used by provider=vibe."},
     },
     "required": ["task"],
 }
@@ -259,7 +265,7 @@ DELEGATE_SCHEMA = {
 TOOLS = [
     {
         "name": "delegate_run",
-        "description": "WHEN: a self-contained implementation or review task can be done by the Vibe agent instead of you. DO NOT use it for work that needs this conversation's context, or for a single edit you can make yourself. HOW: pass `task` (plus optional model, agent, limits). This call blocks until the run ends and returns Vibe's answer and run metadata; background=true returns at once with run, run_dir, pid and alias, collected later with delegate_wait. CLI: {CLI} delegate \"<task>\" [--background] [--alias NAME].",
+        "description": "WHEN: a self-contained implementation or review task can be done by Mistral Vibe or the sandboxed Devin CLI instead of you. DO NOT use it for work that needs this conversation's context, or for a single edit you can make yourself. HOW: pass `task` plus optional provider, model, and limits. Both providers edit this local checkout; provider=devin runs shell commands inside the Devin CLI OS sandbox. This call blocks until the run ends and returns the worker's answer and run metadata; background=true returns at once with run, run_dir, pid and alias, collected later with delegate_wait. CLI: {CLI} delegate \"<task>\" [--provider vibe|devin] [--background] [--alias NAME].",
         "inputSchema": DELEGATE_SCHEMA,
     },
     {
@@ -285,7 +291,7 @@ TOOLS = [
     },
     {
         "name": "delegate_interrupt",
-        "description": "WHEN: a running delegation must be stopped. HOW: pass run or alias. Sends SIGTERM and waits wait_s seconds (default 30). Returns the signaled pids and still_alive; isError when nothing was signaled or processes remain. Vibe still writes its export. To resume that same run with a small follow-up, use delegate_run(session_id=..., task=...). CLI: {CLI} interrupt RUN_OR_ALIAS [--wait S].",
+        "description": "WHEN: a running delegation must be stopped. HOW: pass run or alias. Sends SIGTERM and waits wait_s seconds (default 30). Returns the signaled pids and still_alive; isError when nothing was signaled or processes remain. The backend still writes its export; Devin CLI runs are stopped in their local sandbox. To resume that same run with a small follow-up, use delegate_run(session_id=..., task=...). CLI: {CLI} interrupt RUN_OR_ALIAS [--wait S].",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -321,7 +327,8 @@ def read_export(run_dir) -> dict:
 def build_cmd(args: dict, task: str, run_id: str = None) -> list:
     cmd = ["bash", str(WRAPPER)]
     for key, flag in (
-        ("model", "--model"), ("agent", "--agent"), ("session_id", "--resume"), ("alias", "--alias"),
+        ("provider", "--provider"), ("model", "--model"), ("agent", "--agent"),
+        ("session_id", "--resume"), ("alias", "--alias"),
         ("max_turns", "--max-turns"), ("max_price", "--max-price"),
         ("max_tokens", "--max-tokens"), ("time_limit", "--time-limit"), ("output", "--output"),
     ):
@@ -335,6 +342,14 @@ def build_cmd(args: dict, task: str, run_id: str = None) -> list:
 
 def result_from_run(run_dir: Path, meta: dict, answer: str, errs: str, rc: int, started: float) -> dict:
     export = read_export(run_dir)
+    stderr_file = run_dir / "stderr.txt"
+    if stderr_file.is_file():
+        try:
+            file_errs = stderr_file.read_text(encoding="utf-8")
+            if file_errs and file_errs not in (errs or ""):
+                errs = ((errs or "") + "\n" + file_errs).strip()
+        except Exception:
+            pass
     structured = {
         "answer": answer,
         "exit_code": rc,
@@ -343,6 +358,7 @@ def result_from_run(run_dir: Path, meta: dict, answer: str, errs: str, rc: int, 
         "alias": meta.get("alias") or None,
         "run_dir": str(run_dir),
         "status": "finished",
+        "provider": meta.get("provider") or export.get("provider") or "vibe",
         "mode": meta.get("mode"),
         "model": meta.get("model") or None,
         "session_id": export.get("session_id"),
@@ -351,10 +367,13 @@ def result_from_run(run_dir: Path, meta: dict, answer: str, errs: str, rc: int, 
         "outcome": export.get("outcome"),
         "stop_reason": export.get("stop_reason"),
         "vibe_version": export.get("vibe_version"),
+        "devin_version": export.get("devin_version"),
+        "devin_export": export.get("devin_export"),
+        "sandbox": export.get("sandbox"),
         "stderr_tail": (errs or "")[-2000:],
     }
     meta_text = {k: v for k, v in structured.items() if k not in ("answer", "stderr_tail")}
-    text = (answer if answer.strip() else errs) + "\n\n--- vibe run ---\n" + json.dumps(meta_text, indent=2)
+    text = (answer if answer.strip() else errs) + "\n\n--- delegate run ---\n" + json.dumps(meta_text, indent=2)
     return {"content": [{"type": "text", "text": text}], "structuredContent": structured, "isError": rc != 0}
 
 
@@ -368,6 +387,7 @@ def start_background(args: dict, task: str) -> dict:
         ts = f"{base}-{os.getpid()}-{n}"
     run_dir = runs_root / ts
     run_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(run_dir, 0o700)
     meta_path = run_dir / "meta.json"
     env = dict(os.environ)
     env["DELEGATE_META_FILE"] = str(meta_path)
@@ -547,7 +567,7 @@ def call_status(args: dict) -> dict:
                     s = json.loads(sj.read_text(encoding="utf-8"))
                     running.append({
                         "run": s.get("run"), "pid": s.get("wrapper_pid"), "started_at": s.get("started_at"),
-                        "mode": s.get("mode"), "task_preview": s.get("task_preview"),
+                        "provider": s.get("provider"), "mode": s.get("mode"), "task_preview": s.get("task_preview"),
                     })
                 except Exception:
                     pass
@@ -565,6 +585,9 @@ def call_status(args: dict) -> dict:
                 "stop_reason": e.get("stop_reason"),
                 "exit_code": e.get("exit_code"),
                 "vibe_version": e.get("vibe_version"),
+                "provider": e.get("provider"),
+                "devin_version": e.get("devin_version"),
+                "sandbox": e.get("sandbox"),
             }
     text = "running now:\n" + (json.dumps(running, indent=2) if running else "(none)")
     text += "\n\nrecent finished runs (newest last):\n" + ("\n".join(lines) if lines else "(no runs yet)")
@@ -659,11 +682,12 @@ def cli(argv: list) -> int:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    d = sub.add_parser("delegate", help="run one task via vibe -p (same as MCP delegate_run)", allow_abbrev=False)
+    d = sub.add_parser("delegate", help="run one task through the selected backend (same as MCP delegate_run)", allow_abbrev=False)
     d.add_argument("task", help="self-contained task prompt")
     d.add_argument("--background", action="store_true")
     d.add_argument("--alias")
     d.add_argument("--session-id")
+    d.add_argument("--provider", choices=["vibe", "devin"])
     d.add_argument("--model")
     d.add_argument("--agent")
     d.add_argument("--max-turns", type=int)
@@ -688,7 +712,7 @@ def cli(argv: list) -> int:
     ns = p.parse_args(argv)
     if ns.command == "delegate":
         args = {"task": ns.task}
-        for key in ("background", "alias", "model", "agent", "max_turns", "max_price", "max_tokens", "time_limit", "output"):
+        for key in ("background", "alias", "provider", "model", "agent", "max_turns", "max_price", "max_tokens", "time_limit", "output"):
             v = getattr(ns, key)
             if v is not None and v is not False:
                 args[key] = v
